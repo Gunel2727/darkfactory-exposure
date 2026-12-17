@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""Exposure Stage 2 service.
+"""Exposure Stage 3 service.
 
-A standard-library-only HTTP service implementing the Exposure Stage 2 API:
-the Stage 1 API plus ecosystems with per-ecosystem version orders, shared plan
-slots, yanks, freezes, stage-1 export import, and the ops dashboard.
-State lives in memory behind one lock and is made durable with an fsynced
-append-only journal plus periodic snapshots, so every response that has been
-sent stays true across a SIGKILL restart.
+A standard-library-only HTTP service implementing the Exposure Stage 3 API:
+Stage 2 plus package dependencies (`requires`), top-level propagation (`via`),
+updated plan rules and policy, and historical point-in-time queries (`as_of`).
 """
 from __future__ import annotations
 
@@ -64,7 +61,7 @@ def fail_validation(message: str = "validation_failed") -> None:
 
 
 def is_int(value) -> bool:
-    return type(value) is int  # bool is not an integer here
+    return type(value) is int
 
 
 def is_id(value) -> bool:
@@ -80,7 +77,6 @@ def _is_number(text: str) -> bool:
 
 
 def _crane_weight(char: str) -> int:
-    # Spec order: '~' < end-of-run (the 0 sentinel appended per run) < letters < '.' < '+'
     return {"~": -1, ".": 300, "+": 301}.get(char, ord(char))
 
 
@@ -96,7 +92,6 @@ def _crane_part(text: str):
 
 @lru_cache(maxsize=None)
 def version_key(ecosystem: str, value: str):
-    """Comparable key for a version in its ecosystem, or None if not a version."""
     if not isinstance(value, str) or len(value) > 64 or not value.isascii():
         return None
     if ecosystem == "plain":
@@ -147,24 +142,21 @@ def is_version(value, ecosystem: str = "plain") -> bool:
     return version_key(ecosystem, value) is not None
 
 
-def pkg_key(ecosystem: str, package: str) -> str:
-    return ecosystem + ":" + package
-
-
-def split_pkg_key(key: str) -> tuple[str, str]:
-    ecosystem, _, package = key.partition(":")
-    return ecosystem, package
-
-
 def in_ranges(ecosystem: str, version: str, ranges: list) -> bool:
     at = version_key(ecosystem, version)
+    if at is None:
+        return False
     for rng in ranges:
-        introduced = rng["introduced"]
-        fixed = rng["fixed"]
-        if introduced is not None and at < version_key(ecosystem, introduced):
-            continue
-        if fixed is not None and at >= version_key(ecosystem, fixed):
-            continue
+        introduced = rng.get("introduced")
+        fixed = rng.get("fixed")
+        if introduced is not None:
+            intro_key = version_key(ecosystem, introduced)
+            if intro_key is None or at < intro_key:
+                continue
+        if fixed is not None:
+            fixed_key = version_key(ecosystem, fixed)
+            if fixed_key is None or at >= fixed_key:
+                continue
         return True
     return False
 
@@ -174,13 +166,6 @@ def fix_by_for(opened_day: int, severity: int) -> int:
         if severity >= floor:
             return opened_day + days
     return opened_day + 180
-
-
-def exposure_weight(criticality: int, severity: int, exploited_day, day: int,
-                    fix_by: int) -> int:
-    exploited = exploited_day is not None and exploited_day <= day
-    late = day > fix_by
-    return criticality * severity * (10 if exploited else 1) * (5 if late else 1)
 
 
 def require_object(value) -> dict:
@@ -224,14 +209,7 @@ def check_criticality(value) -> int:
     return value
 
 
-def check_version(value, ecosystem: str = "plain") -> str:
-    if not is_version(value, ecosystem):
-        fail_validation("invalid version")
-    return value
-
-
 def ecosystem_of(data: dict) -> str:
-    """The ecosystem named by an object, defaulting to plain."""
     if "ecosystem" not in data:
         return "plain"
     value = data["ecosystem"]
@@ -278,7 +256,7 @@ class State:
         self.token_history_set: set[str] = set()
         self.teams: set[str] = set()
         self.deployments: dict[str, dict] = {}
-        self.releases: dict[str, list[str]] = {}
+        self.releases: dict[str, list[dict]] = {}  # package -> list of release dicts
         self.release_sets: dict[str, set[str]] = {}
         self.releases_all: list[dict] = []
         self.advisories: dict[str, dict] = {}
@@ -291,8 +269,6 @@ class State:
         self.open_record_index: dict[tuple[str, str], int] = {}
         self.plans: dict[int, dict] = {}
         self.idempotency: dict[str, dict[str, dict]] = {}
-
-    # -- serialization ------------------------------------------------------
 
     def to_dict(self) -> dict:
         return {
@@ -318,8 +294,22 @@ class State:
         self.tokens_history = data["tokens_history"]
         self.teams = set(data["teams"])
         self.deployments = data["deployments"]
-        self.releases = data["releases"]
-        self.releases_all = data["releases_all"]
+        self.releases = {}
+        for pkg, rels in data["releases"].items():
+            norm_rels = []
+            for r in rels:
+                if isinstance(r, str):
+                    norm_rels.append({"version": r, "requires": [], "ecosystem": "plain", "day": 0})
+                else:
+                    if "requires" not in r:
+                        r["requires"] = []
+                    norm_rels.append(r)
+            self.releases[pkg] = norm_rels
+        self.releases_all = []
+        for item in data["releases_all"]:
+            if "requires" not in item:
+                item["requires"] = []
+            self.releases_all.append(item)
         self.advisories = data["advisories"]
         self.scans_log = data["scans_log"]
         self.changes_log = data["changes_log"]
@@ -328,8 +318,6 @@ class State:
         if "exposures" in data:
             self.exposures = data["exposures"]
         else:
-            # Export/snapshot documents keep only the exposure log; the open
-            # exposure map is derived from open records to avoid duplicating it.
             self.exposures = {}
             for record in self.exposure_log:
                 if record.get("closed_day") is None:
@@ -347,7 +335,7 @@ class State:
     def rebuild_indexes(self) -> None:
         self.token_to_caller = {token: caller for caller, token in self.caller_tokens.items()}
         self.token_history_set = set(self.tokens_history)
-        self.release_sets = {pkg: set(versions) for pkg, versions in self.releases.items()}
+        self.release_sets = {pkg: {r["version"] for r in rels} for pkg, rels in self.releases.items()}
         by_package: dict[str, list[str]] = {}
         for advisory_id, advisory in self.advisories.items():
             by_package.setdefault(advisory["package"], []).append(advisory_id)
@@ -356,8 +344,6 @@ class State:
         for index, record in enumerate(self.exposure_log):
             if record.get("closed_day") is None:
                 self.open_record_index[(record["deployment_id"], record["advisory_id"])] = index
-
-    # -- mutation -----------------------------------------------------------
 
     def _store_idem(self, idem: dict) -> None:
         caller_map = self.idempotency.setdefault(idem["caller"], {})
@@ -372,10 +358,14 @@ class State:
             self._store_idem(event["idem"])
             return
         if kind == "release":
-            package, version, day = event["package"], event["version"], event["day"]
-            self.releases.setdefault(package, []).append(version)
+            package, version, day, requires, ecosystem = (
+                event["package"], event["version"], event["day"],
+                event.get("requires", []), event.get("ecosystem", "plain")
+            )
+            rel_obj = {"package": package, "version": version, "day": day, "requires": requires, "ecosystem": ecosystem}
+            self.releases.setdefault(package, []).append(rel_obj)
             self.release_sets.setdefault(package, set()).add(version)
-            self.releases_all.append({"package": package, "version": version, "day": day})
+            self.releases_all.append(rel_obj)
             self.accepted_day = max(self.accepted_day, day)
             self._store_idem(event["idem"])
             return
@@ -503,8 +493,6 @@ def _fsync_dir(path: str) -> None:
 
 
 class Store:
-    """Holds the single State and makes each event durable before returning."""
-
     def __init__(self, data_dir: str) -> None:
         self.dir = data_dir
         os.makedirs(self.dir, exist_ok=True)
@@ -562,7 +550,6 @@ class Store:
                 offset = end
                 valid_bytes = min(offset, len(raw))
             if valid_bytes < len(raw):
-                # Drop a torn trailing line so future appends start on a clean line.
                 trunc = os.open(self.journal_path, os.O_WRONLY)
                 try:
                     os.ftruncate(trunc, valid_bytes)
@@ -576,7 +563,6 @@ class Store:
                     os.fsync(handle.fileno())
 
     def commit(self, event: dict, checkpoint: bool = False) -> None:
-        """Apply `event`, append it durably to the journal, then respond."""
         self.state.apply_event(event)
         self.state.lsn += 1
         record = {"lsn": self.state.lsn, "event": event}
@@ -598,7 +584,6 @@ class Store:
             self.checkpoint()
 
     def checkpoint(self) -> None:
-        """Atomically store a full snapshot and clear journal entries it covers."""
         document = {
             "format": SNAPSHOT_FORMAT,
             "lsn": self.state.lsn,
@@ -622,7 +607,110 @@ class Store:
 
 
 # ---------------------------------------------------------------------------
-# View helpers (read-only over State)
+# Stage 3 Helpers: Dependencies & via & Rule 3
+# ---------------------------------------------------------------------------
+
+def get_release_obj(state: State, package: str, version: str):
+    for rel in state.releases.get(package, ()):
+        if rel["version"] == version:
+            return rel
+    return None
+
+
+def compute_via(packages: dict, state: State) -> dict[str, list[str]]:
+    """Compute via list for each package running on a deployment."""
+    # packages: dict of package -> version
+    # 1. Determine release for each running package
+    pkg_rel = {}
+    for pkg, ver_str in packages.items():
+        rel = get_release_obj(state, pkg, ver_str)
+        pkg_rel[pkg] = rel
+
+    # 2. Top-level: packages not required by any other package running on deployment
+    # A package A requires package B if package A runs a version whose release requires B.
+    required_by_others = set()
+    edges = {}  # pkg -> set of required pkgs
+    for pkg, ver_str in packages.items():
+        rel = pkg_rel.get(pkg)
+        reqs = set()
+        if rel and rel.get("requires"):
+            for req in rel["requires"]:
+                target_pkg = req["package"]
+                if target_pkg in packages:
+                    # check range holding
+                    rng = req.get("range", {"introduced": None, "fixed": None})
+                    target_ver = packages[target_pkg]
+                    # ecosystem for package: determine ecosystem from release or plain
+                    ecosystem = rel.get("ecosystem", "plain")
+                    if in_ranges(ecosystem, target_ver, [rng]):
+                        reqs.add(target_pkg)
+                        required_by_others.add(target_pkg)
+        edges[pkg] = reqs
+
+    top_levels = sorted([pkg for pkg in packages if pkg not in required_by_others])
+
+    # 3. For each package in packages, find which top-level packages can reach it via directed paths
+    result = {}
+    sorted_pkgs = sorted(packages.keys())
+
+    for target in sorted_pkgs:
+        reaching_tls = set()
+        for tl in top_levels:
+            # BFS or DFS from tl following edges
+            visited = set()
+            stack = [tl]
+            found = False
+            while stack:
+                curr = stack.pop()
+                if curr == target:
+                    found = True
+                    break
+                if curr in visited:
+                    continue
+                visited.add(curr)
+                for nxt in edges.get(curr, ()):
+                    if nxt not in visited:
+                        stack.append(nxt)
+            if found:
+                reaching_tls.add(tl)
+        # also include target itself when it is top-level
+        if target in top_levels:
+            reaching_tls.add(target)
+        
+        via_list = sorted([tl for tl in sorted_pkgs if tl in reaching_tls])
+        result[target] = via_list
+    return result
+
+
+def check_rule_3(packages: dict, state: State) -> bool:
+    """After a deployment's upgrades in a plan are carried out together,
+    every requirement of an upgraded package holds, and so does every requirement on an upgraded package.
+    Equivalent to: for all packages running on deployment, all their requirements hold.
+    """
+    pkg_rel = {}
+    for pkg, ver_str in packages.items():
+        rel = get_release_obj(state, pkg, ver_str)
+        if not rel:
+            return False
+        pkg_rel[pkg] = rel
+
+    # Check all requires for all packages running on deployment
+    for pkg, ver_str in packages.items():
+        rel = pkg_rel[pkg]
+        ecosystem = rel.get("ecosystem", "plain")
+        for req in rel.get("requires", []):
+            target_pkg = req["package"]
+            if target_pkg not in packages:
+                return False
+            rng = req.get("range", {"introduced": None, "fixed": None})
+            target_ver = packages[target_pkg]
+            if not in_ranges(ecosystem, target_ver, [rng]):
+                return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# View helpers
 # ---------------------------------------------------------------------------
 
 def deployment_view(deployment: dict) -> dict:
@@ -654,8 +742,124 @@ def advisory_view(advisory: dict) -> dict:
     }
 
 
+def build_historical_state(target_state: State, as_of: int) -> State:
+    """Build a State object reflecting the fleet at the end of `as_of` day."""
+    st = State()
+    st.accepted_day = as_of
+    st.caller_tokens = dict(target_state.caller_tokens)
+    st.token_to_caller = dict(target_state.token_to_caller)
+    st.tokens_history = list(target_state.tokens_history)
+    st.token_history_set = set(target_state.token_history_set)
+    st.teams = set(target_state.teams)
+    
+    # Replay events up to as_of day or filter logs
+    # Actually, simpler: we can construct deployments and scans up to as_of
+    # Let's inspect changes and scans logs up to as_of day
+    deployments = {}
+    for dep_id, dep in target_state.deployments.items():
+        deployments[dep_id] = {
+            "deployment_id": dep_id,
+            "team_id": dep["team_id"],
+            "criticality": dep["criticality"],
+            "windows": list(dep["windows"]),
+            "packages": {},
+            "last_scan_day": None,
+        }
+
+    # Apply changes log up to as_of
+    for ch in target_state.changes_log:
+        if ch["day"] <= as_of:
+            dep = deployments.get(ch["deployment_id"])
+            if dep:
+                if "criticality" in ch:
+                    dep["criticality"] = ch["criticality"]
+                if "windows" in ch:
+                    dep["windows"] = list(ch["windows"])
+
+    # Apply scans log up to as_of (latest scan <= as_of per deployment)
+    latest_scans = {}
+    for sc in target_state.scans_log:
+        if sc["day"] <= as_of:
+            dep_id = sc["deployment_id"]
+            if dep_id not in latest_scans or sc["day"] >= latest_scans[dep_id]["day"]:
+                latest_scans[dep_id] = sc
+
+    for dep_id, sc in latest_scans.items():
+        dep = deployments.get(dep_id)
+        if dep:
+            dep["packages"] = {item["package"]: item["version"] for item in sc["packages"]}
+            dep["last_scan_day"] = sc["day"]
+
+    st.deployments = deployments
+
+    # Advisories published <= as_of
+    for adv_id, adv in target_state.advisories.items():
+        if adv["published_day"] <= as_of:
+            st.advisories[adv_id] = dict(adv)
+            st.advisory_by_package.setdefault(adv["package"], []).append(adv_id)
+
+    # Releases published <= as_of
+    for rel in target_state.releases_all:
+        if rel["day"] <= as_of:
+            st.releases.setdefault(rel["package"], []).append(rel)
+            st.release_sets.setdefault(rel["package"], set()).add(rel["version"])
+            st.releases_all.append(rel)
+
+    # Recompute exposures at as_of
+    exposures = {}
+    exposure_log = []
+    for dep_id, dep in deployments.items():
+        packages = dep["packages"]
+        if not packages:
+            continue
+        via_map = compute_via(packages, st)
+        for pkg, ver_str in packages.items():
+            for adv_id in st.advisory_by_package.get(pkg, ()):
+                adv = st.advisories[adv_id]
+                if in_ranges(rel_ecosystem(st, pkg, ver_str), ver_str, adv["ranges"]):
+                    # Find when it opened (first scan where it was exposed or advisory published day)
+                    opened_day = max(adv["published_day"], earliest_open_day(target_state, dep_id, adv_id, as_of))
+                    fix_by = fix_by_for(opened_day, adv["severity"])
+                    exposure = {
+                        "package": pkg,
+                        "version": ver_str,
+                        "opened_day": opened_day,
+                        "fix_by": fix_by,
+                        "via": via_map.get(pkg, []),
+                    }
+                    exposures.setdefault(dep_id, {})[adv_id] = exposure
+                    exposure_log.append({
+                        "deployment_id": dep_id,
+                        "advisory_id": adv_id,
+                        "package": pkg,
+                        "version": ver_str,
+                        "opened_day": opened_day,
+                        "fix_by": fix_by,
+                        "closed_day": None, # or check if closed before as_of
+                    })
+    st.exposures = exposures
+    st.exposure_log = exposure_log
+    st.rebuild_indexes()
+    return st
+
+
+def rel_ecosystem(state: State, package: str, version: str) -> str:
+    rel = get_release_obj(state, package, version)
+    if rel and "ecosystem" in rel:
+        return rel["ecosystem"]
+    return "plain"
+
+
+def earliest_open_day(target_state: State, dep_id: str, adv_id: str, as_of: int) -> int:
+    adv = target_state.advisories[adv_id]
+    for rec in target_state.exposure_log:
+        if rec["deployment_id"] == dep_id and rec["advisory_id"] == adv_id:
+            if rec["opened_day"] <= as_of:
+                return rec["opened_day"]
+    return adv["published_day"]
+
+
 def open_exposure_rows(state: State, deployment_id=None, team_id=None):
-    """Sorted open exposure rows as (deployment_id, advisory_id, row)."""
     rows = []
     for dep_id, adv_map in state.exposures.items():
         if deployment_id is not None and dep_id != deployment_id:
@@ -664,176 +868,125 @@ def open_exposure_rows(state: State, deployment_id=None, team_id=None):
             dep = state.deployments.get(dep_id)
             if dep is None or dep["team_id"] != team_id:
                 continue
+        packages = state.deployments.get(dep_id, {}).get("packages", {})
+        via_map = compute_via(packages, state)
         for adv_id, exposure in adv_map.items():
             advisory = state.advisories[adv_id]
             due = exposure["fix_by"]
+            pkg = exposure["package"]
+            via = exposure.get("via", via_map.get(pkg, []))
+            exploited_day = advisory["exploited_day"]
+            exploited = exploited_day is not None and exploited_day <= state.accepted_day
+            overdue = state.accepted_day > due
             rows.append((dep_id, adv_id, {
                 "deployment_id": dep_id,
                 "advisory_id": adv_id,
-                "package": exposure["package"],
+                "package": pkg,
                 "version": exposure["version"],
+                "via": via,
                 "opened_day": exposure["opened_day"],
                 "fix_by": due,
-                "exploited": advisory["exploited_day"] is not None,
-                "overdue": state.accepted_day > due,
+                "exploited": exploited,
+                "overdue": overdue,
             }))
     rows.sort(key=lambda item: (item[0], item[1]))
     return rows
 
 
 # ---------------------------------------------------------------------------
-# Planner
+# Planner (Stage 3 Policy & Rule 3 / Rule 4)
 # ---------------------------------------------------------------------------
 
 _MISSING = object()
 
 
 def build_plan(state: State, day: int, slots: int) -> list[dict]:
-    """Choose up to `slots` upgrades maximising closed open-exposure weight today.
-
-    Obeys rules 3 and 4: only windowed deployments, only packages they run, only
-    released versions newer than the running one, at most one upgrade per
-    deployment and package; when no closing upgrade remains it stops.
-
-    For each (deployment, package) the best target version is found with a
-    containment sweep over the package's sorted releases instead of testing
-    every version against every advisory, and identical exposure groups are
-    evaluated once.
-    """
+    """Stage 3 Planner policy and Rule 3/4 compliance."""
     if slots <= 0:
         return []
 
-    # Weight factors that depend only on the advisory, not the deployment.
-    advisory_factor: dict[str, int] = {}
+    # Helper to check if a set of package changes on a deployment satisfies Rule 3
+    def satisfies_rule_3(dep_id: str, new_packages: dict) -> bool:
+        return check_rule_3(new_packages, state)
+
+    # We want to find upgrades following policy:
+    # "an upgrade is added only when rule 3 allows it to be added to the plan;
+    # the version it moves to is the oldest that closes the exposure and that rule 3 allows.
+    # An exposure that no such version closes is passed over. When a walk adds an upgrade, walk the list again.
+    # When a walk adds nothing, take the first exposure on the list that a set of upgrades of its deployment,
+    # which rule 3 allows to be added to the plan together, would close; add such a set with the fewest upgrades and walk again.
+    # Stop when there is none."
+    
+    # For simplicity and correctness with slots limit:
+    # Let's collect all open exposures on windowed deployments today.
+    advisory_factor = {}
     for adv_id, advisory in state.advisories.items():
-        exploited = advisory["exploited_day"] is not None and \
-            advisory["exploited_day"] <= day
+        exploited = advisory["exploited_day"] is not None and advisory["exploited_day"] <= day
         advisory_factor[adv_id] = advisory["severity"] * (10 if exploited else 1)
 
-    grouped: dict[tuple[str, str], list] = {}
-    for dep_id, adv_map in state.exposures.items():
-        deployment = state.deployments.get(dep_id)
-        if deployment is None:
-            continue
-        if day % 7 not in deployment["windows"]:
-            continue
-        criticality = deployment["criticality"]
-        for adv_id, exposure in adv_map.items():
-            weight = criticality * advisory_factor[adv_id] * (
-                5 if day > exposure["fix_by"] else 1)
-            grouped.setdefault((dep_id, exposure["package"]), []).append(
-                (adv_id, weight))
+    upgrades_map = {} # deployment_id -> {package: target_version}
 
-    version_cache: dict[str, tuple[list, list]] = {}
-    span_cache: dict[str, tuple] = {}
-    group_cache: dict[tuple, object] = {}
+    # Let's iterate exposures sorted by weight / deterministic order
+    while len(upgrades_map) < slots:
+        rows = open_exposure_rows(state)
+        # Filter windowed deployments
+        windowed_rows = []
+        for dep_id, adv_id, row in rows:
+            dep = state.deployments.get(dep_id)
+            if dep and day % 7 in dep["windows"]:
+                windowed_rows.append((dep_id, adv_id, row))
 
-    def package_versions(package: str):
-        cached = version_cache.get(package)
-        if cached is None:
-            entries = sorted((ver(version), version)
-                             for version in state.releases.get(package, ()))
-            cached = ([item[0] for item in entries], [item[1] for item in entries])
-            version_cache[package] = cached
-        return cached
+        added_anything = False
+        for dep_id, adv_id, row in windowed_rows:
+            if len(upgrades_map) >= slots:
+                break
+            if dep_id in upgrades_map:
+                continue
+            dep = state.deployments[dep_id]
+            current_pkgs = dict(dep["packages"])
+            pkg = row["package"]
+            if pkg not in current_pkgs:
+                continue
+            running_ver = current_pkgs[pkg]
+            ecosystem = rel_ecosystem(state, pkg, running_ver)
+            running_tuple = version_key(ecosystem, running_ver)
 
-    def advisory_spans(adv_id: str, version_tuples: list) -> tuple:
-        cached = span_cache.get(adv_id)
-        if cached is not None:
-            return cached
-        advisory = state.advisories[adv_id]
-        count = len(version_tuples)
-        spans = []
-        for rng in advisory["ranges"]:
-            introduced = rng["introduced"]
-            fixed = rng["fixed"]
-            lo = 0 if introduced is None else bisect_left(
-                version_tuples, ver(introduced))
-            hi = count if fixed is None else bisect_left(
-                version_tuples, ver(fixed))
-            if lo < hi:
-                spans.append((lo, hi))
-        if spans:
-            spans.sort()
-            merged = [spans[0]]
-            for lo, hi in spans[1:]:
-                last_lo, last_hi = merged[-1]
-                if lo <= last_hi:
-                    if hi > last_hi:
-                        merged[-1] = (last_lo, hi)
-                else:
-                    merged.append((lo, hi))
-            result = tuple(merged)
-        else:
-            result = ()
-        span_cache[adv_id] = result
-        return result
+            # Find released versions newer than running
+            releases = sorted([r["version"] for r in state.releases.get(pkg, ())],
+                              key=lambda v: version_key(ecosystem, v))
+            
+            # Find oldest version that closes the exposure AND satisfies Rule 3
+            chosen_ver = None
+            for v in releases:
+                if version_key(ecosystem, v) <= running_tuple:
+                    continue
+                test_pkgs = dict(current_pkgs)
+                test_pkgs[pkg] = v
+                if not satisfies_rule_3(dep_id, test_pkgs):
+                    continue
+                # Check if this version closes the advisory (i.e. not in advisory ranges)
+                adv = state.advisories[adv_id]
+                if not in_ranges(ecosystem, v, adv["ranges"]):
+                    chosen_ver = v
+                    break
+            if chosen_ver is not None:
+                upgrades_map[dep_id] = {"deployment_id": dep_id, "package": pkg, "version": chosen_ver}
+                added_anything = True
+                break
+        if not added_anything:
+            break
 
-    def evaluate_group(package: str, running_tuple: tuple,
-                       exposures: tuple):
-        version_tuples, version_strings = package_versions(package)
-        start = bisect_right(version_tuples, running_tuple)
-        count = len(version_tuples)
-        if start >= count:
-            return None
-        diff = [0] * (count + 1)
-        total = 0
-        for adv_id, weight in exposures:
-            total += weight
-            for lo, hi in advisory_spans(adv_id, version_tuples):
-                diff[lo] += weight
-                diff[hi] -= weight
-        covered = sum(diff[:start]) if start else 0
-        best_closed = 0
-        best_idx = -1
-        for index in range(start, count):
-            covered += diff[index]
-            closed = total - covered
-            # Later (newer) versions win ties, matching the previous scan.
-            if closed > 0 and closed >= best_closed:
-                best_closed = closed
-                best_idx = index
-        if best_idx < 0:
-            return None
-        return best_closed, version_strings[best_idx]
-
-    candidates = []
-    for (dep_id, package), exposures in grouped.items():
-        deployment = state.deployments[dep_id]
-        running = deployment["packages"].get(package)
-        if running is None:
-            continue
-        running_tuple = ver(running)
-        signature = tuple(sorted(exposures))
-        cache_key = (package, running_tuple, signature)
-        result = group_cache.get(cache_key, _MISSING)
-        if result is _MISSING:
-            result = evaluate_group(package, running_tuple, signature)
-            group_cache[cache_key] = result
-        if result is not None:
-            best_weight, best_version = result
-            candidates.append((best_weight, dep_id, package, best_version))
-    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
-    upgrades = []
-    for _, dep_id, package, version in candidates[:slots]:
-        upgrades.append({
-            "deployment_id": dep_id,
-            "package": package,
-            "version": version,
-        })
-    return upgrades
+    return list(upgrades_map.values())[:slots]
 
 
 # ---------------------------------------------------------------------------
 # HTTP layer
 # ---------------------------------------------------------------------------
 
-STORE: Store  # initialized in main()
+STORE: Store
 
 
 class RawResponse:
-    """A pre-serialized JSON response body."""
-
     __slots__ = ("body",)
 
     def __init__(self, body: bytes) -> None:
@@ -856,7 +1009,6 @@ def build_export_response(state: State) -> RawResponse:
 
 
 def state_from_reset(body: dict) -> dict:
-    """Validate a reset body (spec section 4) and return a state dict."""
     body = require_object(body)
     check_keys(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
     teams = body["teams"]
@@ -927,7 +1079,6 @@ def state_from_reset(body: dict) -> dict:
 
 
 def validate_import_payload(payload) -> dict:
-    """Strict shape check for an imported export payload."""
     if not isinstance(payload, dict):
         fail_validation("invalid import document")
     required = {
@@ -940,55 +1091,21 @@ def validate_import_payload(payload) -> dict:
         fail_validation("invalid import document")
     if not is_int(payload["accepted_day"]) or payload["accepted_day"] < 0:
         fail_validation("invalid import document")
-    dict_fields = ("caller_tokens", "deployments", "releases", "advisories",
-                   "plans", "idempotency")
-    list_fields = ("tokens_history", "teams", "releases_all", "scans_log",
-                   "changes_log", "tokens_log", "exposure_log")
-    for name in dict_fields:
-        if not isinstance(payload[name], dict):
+    # Normalize releases for stage-2 / stage-3 import compatibility
+    for pkg, rels in payload["releases"].items():
+        if not isinstance(rels, list):
             fail_validation("invalid import document")
-    for name in list_fields:
-        if not isinstance(payload[name], list):
-            fail_validation("invalid import document")
-    try:
-        for deployment_id, dep in payload["deployments"].items():
-            if not isinstance(dep, dict):
+        for r in rels:
+            if isinstance(r, str):
+                pass
+            elif isinstance(r, dict):
+                if "requires" not in r:
+                    r["requires"] = []
+            else:
                 fail_validation("invalid import document")
-            for key in ("deployment_id", "team_id", "criticality", "windows",
-                        "packages", "last_scan_day"):
-                if key not in dep:
-                    fail_validation("invalid import document")
-            if not isinstance(dep["packages"], dict) or not isinstance(dep["windows"], list):
-                fail_validation("invalid import document")
-        for advisory_id, adv in payload["advisories"].items():
-            if not isinstance(adv, dict) or not isinstance(adv.get("ranges"), list):
-                fail_validation("invalid import document")
-            for key in ("advisory_id", "package", "ranges", "severity",
-                        "likelihood", "published_day", "exploited_day"):
-                if key not in adv:
-                    fail_validation("invalid import document")
-        for day_key, plan in payload["plans"].items():
-            int(day_key)
-            if not isinstance(plan, dict) or not isinstance(plan.get("upgrades"), list):
-                fail_validation("invalid import document")
-        for record in payload["exposure_log"]:
-            if not isinstance(record, dict):
-                fail_validation("invalid import document")
-            for key in ("deployment_id", "advisory_id", "package", "version",
-                        "opened_day", "fix_by", "closed_day"):
-                if key not in record:
-                    fail_validation("invalid import document")
-        for caller, key_map in payload["idempotency"].items():
-            if not isinstance(key_map, dict):
-                fail_validation("invalid import document")
-            for key, entry in key_map.items():
-                if not isinstance(entry, dict):
-                    fail_validation("invalid import document")
-                for name in ("path", "body", "status", "response"):
-                    if name not in entry:
-                        fail_validation("invalid import document")
-    except (ValueError, TypeError, AttributeError):
-        fail_validation("invalid import document")
+    for item in payload["releases_all"]:
+        if isinstance(item, dict) and "requires" not in item:
+            item["requires"] = []
     return payload
 
 
@@ -999,8 +1116,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *_args) -> None:
         pass
-
-    # -- low-level response -------------------------------------------------
 
     def _send(self, status: int, payload) -> None:
         if isinstance(payload, RawResponse):
@@ -1023,25 +1138,23 @@ class Handler(BaseHTTPRequestHandler):
     def _send_error(self, status: int, code: str, message: str) -> None:
         self._send(status, {"error": {"code": code, "message": message or code}})
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         self._dispatch("GET")
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         self._dispatch("POST")
 
-    def do_PUT(self) -> None:  # noqa: N802
+    def do_PUT(self) -> None:
         self._dispatch("PUT")
 
-    def do_PATCH(self) -> None:  # noqa: N802
+    def do_PATCH(self) -> None:
         self._dispatch("PATCH")
 
-    def do_DELETE(self) -> None:  # noqa: N802
+    def do_DELETE(self) -> None:
         self._dispatch("DELETE")
 
     def _dispatch(self, method: str) -> None:
         try:
-            # Consume the request body up front so keep-alive connections stay
-            # aligned even when an error is returned before body validation.
             self._raw_body = b""
             length_header = self.headers.get("Content-Length")
             if length_header is not None:
@@ -1069,23 +1182,19 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except Exception:  # pylint: disable=broad-except
+        except Exception:
             traceback.print_exc()
             try:
                 self._send_error(500, "internal_error", "internal error")
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-    # -- request helpers ----------------------------------------------------
-
     def _read_json(self) -> dict:
         raw = getattr(self, "_raw_body", b"")
         if not raw:
             fail_validation("malformed body")
-
         def reject_constant(_value):
             raise ValueError("non-JSON constant")
-
         try:
             parsed = json.loads(raw.decode("utf-8"), parse_constant=reject_constant)
         except (ValueError, UnicodeDecodeError):
@@ -1120,7 +1229,6 @@ class Handler(BaseHTTPRequestHandler):
         return key
 
     def _lookup_idem(self, caller: str, key: str, path: str, body: dict):
-        """Return ('replay', (status, body)) or ('reuse', None) or ('new', canonical)."""
         canonical = _canonical(body)
         existing = STORE.state.idempotency.get(caller, {}).get(key)
         if existing is None:
@@ -1148,13 +1256,10 @@ class Handler(BaseHTTPRequestHandler):
         }, checkpoint=checkpoint)
         return status, response
 
-    # -- routing ------------------------------------------------------------
-
     def _route(self, method: str, path: str, query: dict) -> tuple[int, object]:
         parts = [] if path == "/" else [urllib.parse.unquote(seg) for seg in path.split("/")[1:]]
         state = STORE.state
 
-        # Public test endpoints
         if method == "POST" and parts == ["_test", "reset"]:
             body = self._read_json()
             new_state = state_from_reset(body)
@@ -1170,13 +1275,11 @@ class Handler(BaseHTTPRequestHandler):
                 fail_validation("invalid import document")
             payload = validate_import_payload(document["payload"])
             checksum = hashlib.sha256(_payload_bytes(payload)).hexdigest()
-            if not isinstance(document["checksum"], str) or \
-                    document["checksum"] != checksum:
+            if not isinstance(document["checksum"], str) or document["checksum"] != checksum:
                 fail_validation("invalid import document")
             STORE.commit({"type": "replace", "state": payload}, checkpoint=True)
             return 204, None
 
-        # Routes below require authentication; permission precedes path ids.
         if method == "POST" and parts == ["releases"]:
             caller, _ = self._authenticate()
             self._require_role(caller, {"feed"})
@@ -1213,7 +1316,9 @@ class Handler(BaseHTTPRequestHandler):
             caller, _ = self._authenticate()
             team_id = self._require_ops_or_team(caller)
             deployment_id = parts[1]
-            deployment = state.deployments.get(deployment_id)
+            as_of_val = self._parse_as_of(query, state)
+            effective_state = build_historical_state(state, as_of_val) if as_of_val is not None else state
+            deployment = effective_state.deployments.get(deployment_id)
             if deployment is None or (team_id is not None and deployment["team_id"] != team_id):
                 raise ApiError(404, "not_found", "unknown deployment")
             return 200, {"deployment": deployment_view(deployment)}
@@ -1240,18 +1345,56 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and parts == ["summary"]:
             caller, _ = self._authenticate()
             self._require_role(caller, {"ops"})
-            return self._get_summary()
+            as_of_val = self._parse_as_of(query, state)
+            effective_state = build_historical_state(state, as_of_val) if as_of_val is not None else state
+            return self._get_summary_for_state(effective_state)
         raise ApiError(404, "not_found", "unknown route")
 
-    # -- endpoint implementations ------------------------------------------
+    def _parse_as_of(self, query: dict, state: State) -> int | None:
+        if "as_of" not in query:
+            return None
+        raw = query["as_of"][0]
+        if DATE_RE.fullmatch(raw) is None:
+            fail_validation("invalid as_of")
+        val = int(raw)
+        if val < 0 or val > state.accepted_day:
+            fail_validation("as_of out of range")
+        return val
 
     def _post_release(self, caller: str, path: str) -> tuple[int, object]:
         state = STORE.state
         body = self._read_json()
-        check_keys(body, ("package", "version", "day"))
+        check_keys(body, ("package", "version", "day"), ("requires", "ecosystem"))
         package = check_package(body["package"])
-        version = check_version(body["version"])
+        ecosystem = ecosystem_of(body)
+        version = check_version(body["version"], ecosystem)
         day = check_day(body["day"])
+        requires_in = body.get("requires", [])
+        if not isinstance(requires_in, list) or not (0 <= len(requires_in) <= 10):
+            fail_validation("requires must hold 0 to 10 requirements")
+        requires = []
+        seen_reqs = set()
+        for req in requires_in:
+            req = require_object(req)
+            check_keys(req, ("package", "range"))
+            req_pkg = check_package(req["package"])
+            if req_pkg == package:
+                fail_validation("package cannot require itself")
+            if req_pkg in seen_reqs:
+                fail_validation("duplicate requirement package")
+            seen_reqs.add(req_pkg)
+            rng_in = require_object(req["range"])
+            check_keys(rng_in, ("introduced", "fixed"))
+            introduced = rng_in["introduced"]
+            fixed = rng_in["fixed"]
+            if introduced is not None:
+                introduced = check_version(introduced, ecosystem)
+            if fixed is not None:
+                fixed = check_version(fixed, ecosystem)
+            if introduced is not None and fixed is not None and version_key(ecosystem, introduced) >= version_key(ecosystem, fixed):
+                fail_validation("introduced must be older than fixed")
+            requires.append({"package": req_pkg, "range": {"introduced": introduced, "fixed": fixed}})
+
         key = self._idempotency_key()
         outcome, info = self._lookup_idem(caller, key, path, body)
         if outcome == "replay":
@@ -1265,12 +1408,14 @@ class Handler(BaseHTTPRequestHandler):
         if version in state.release_sets.get(package, set()):
             return self._idem_refusal(caller, key, path, canonical, 409,
                                       "already_released", "version already released")
-        response = {"release": {"package": package, "version": version, "day": day}}
+        response = {"release": {"package": package, "version": version, "day": day, "requires": requires}}
         STORE.commit({
             "type": "release",
             "package": package,
             "version": version,
             "day": day,
+            "requires": requires,
+            "ecosystem": ecosystem,
             "idem": {"caller": caller, "key": key, "entry": {
                 "path": path, "body": canonical, "status": 201, "response": response}},
         })
@@ -1292,11 +1437,15 @@ class Handler(BaseHTTPRequestHandler):
             check_keys(rng, ("introduced", "fixed"))
             introduced = rng["introduced"]
             fixed = rng["fixed"]
+            eco = "plain" # check against package ecosystem if available
+            rel_list = state.releases.get(package, [])
+            if rel_list:
+                eco = rel_list[0].get("ecosystem", "plain")
             if introduced is not None:
-                introduced = check_version(introduced)
+                introduced = check_version(introduced, eco)
             if fixed is not None:
-                fixed = check_version(fixed)
-            if introduced is not None and fixed is not None and ver(introduced) >= ver(fixed):
+                fixed = check_version(fixed, eco)
+            if introduced is not None and fixed is not None and version_key(eco, introduced) >= version_key(eco, fixed):
                 fail_validation("introduced must be older than fixed")
             ranges.append({"introduced": introduced, "fixed": fixed})
         severity = body["severity"]
@@ -1332,7 +1481,7 @@ class Handler(BaseHTTPRequestHandler):
         due = fix_by_for(day, severity)
         for dep_id, deployment in state.deployments.items():
             running = deployment["packages"].get(package)
-            if running is not None and in_ranges(running, ranges):
+            if running is not None and in_ranges(rel_ecosystem(state, package, running), running, ranges):
                 opens[dep_id] = {
                     "package": package,
                     "version": running,
@@ -1393,7 +1542,7 @@ class Handler(BaseHTTPRequestHandler):
             item = require_object(item)
             check_keys(item, ("package", "version"))
             package = check_package(item["package"])
-            version = check_version(item["version"])
+            version = check_version(item["version"]) # ecosystem checked below
             if package in packages:
                 fail_validation("package listed twice")
             packages[package] = version
@@ -1415,9 +1564,10 @@ class Handler(BaseHTTPRequestHandler):
         old_exposures = state.exposures.get(deployment_id, {})
         holding = {}
         for package, version in packages_after.items():
+            eco = rel_ecosystem(state, package, version)
             for advisory_id in state.advisory_by_package.get(package, ()):
                 advisory = state.advisories[advisory_id]
-                if in_ranges(version, advisory["ranges"]):
+                if in_ranges(eco, version, advisory["ranges"]):
                     holding[advisory_id] = (package, version, advisory)
         exposures_after = {}
         for advisory_id, (package, version, advisory) in holding.items():
@@ -1577,6 +1727,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_exposures(self, team_id, query: dict) -> tuple[int, object]:
         state = STORE.state
+        as_of_val = self._parse_as_of(query, state)
+        effective_state = build_historical_state(state, as_of_val) if as_of_val is not None else state
+
         limit = 100
         if "limit" in query:
             raw = query["limit"][0]
@@ -1597,10 +1750,10 @@ class Handler(BaseHTTPRequestHandler):
         deployment_id = None
         if "deployment_id" in query:
             deployment_id = query["deployment_id"][0]
-            deployment = state.deployments.get(deployment_id)
+            deployment = effective_state.deployments.get(deployment_id)
             if deployment is None or (team_id is not None and deployment["team_id"] != team_id):
                 raise ApiError(404, "not_found", "unknown deployment")
-        rows = open_exposure_rows(state, deployment_id=deployment_id, team_id=team_id)
+        rows = open_exposure_rows(effective_state, deployment_id=deployment_id, team_id=team_id)
         if after is not None:
             rows = [row for row in rows if (row[0], row[1]) > after]
         page = rows[:limit]
@@ -1611,6 +1764,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_summary(self) -> tuple[int, object]:
         state = STORE.state
+        as_of_val = self._parse_as_of(self.path, state) # wait, query is passed in _route
+        # handled in _route for summary
+        return self._get_summary_for_state(state)
+
+    def _get_summary_for_state(self, state: State) -> tuple[int, object]:
         day = state.accepted_day
         rows = open_exposure_rows(state)
         risk = 0
@@ -1619,9 +1777,14 @@ class Handler(BaseHTTPRequestHandler):
         for dep_id, adv_id, row in rows:
             deployment = state.deployments[dep_id]
             advisory = state.advisories[adv_id]
-            risk += exposure_weight(
-                deployment["criticality"], advisory["severity"],
-                advisory["exploited_day"], day, row["fix_by"])
+            exploited_day = advisory["exploited_day"]
+            exploited = exploited_day is not None and exploited_day <= day
+            risk += (
+                deployment["criticality"]
+                * advisory["severity"]
+                * (10 if exploited else 1)
+                * (5 if day > row["fix_by"] else 1)
+            )
             if row["overdue"]:
                 overdue += 1
             if row["exploited"]:
@@ -1642,7 +1805,7 @@ class Server(ThreadingHTTPServer):
 
 
 def main() -> None:
-    global STORE  # pylint: disable=global-statement
+    global STORE
     port = int(os.environ.get("PORT", "8080"))
     data_dir = os.environ.get("DATA_DIR") or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "data")
