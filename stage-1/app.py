@@ -16,6 +16,7 @@ import tempfile
 import threading
 import traceback
 import urllib.parse
+from bisect import bisect_left, bisect_right
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -210,7 +211,6 @@ class State:
             "scans_log": self.scans_log,
             "changes_log": self.changes_log,
             "tokens_log": self.tokens_log,
-            "exposures": self.exposures,
             "exposure_log": self.exposure_log,
             "plans": {str(day): plan for day, plan in self.plans.items()},
             "idempotency": self.idempotency,
@@ -228,8 +228,22 @@ class State:
         self.scans_log = data["scans_log"]
         self.changes_log = data["changes_log"]
         self.tokens_log = data["tokens_log"]
-        self.exposures = data["exposures"]
         self.exposure_log = data.get("exposure_log", [])
+        if "exposures" in data:
+            self.exposures = data["exposures"]
+        else:
+            # Export/snapshot documents keep only the exposure log; the open
+            # exposure map is derived from open records to avoid duplicating it.
+            self.exposures = {}
+            for record in self.exposure_log:
+                if record.get("closed_day") is None:
+                    self.exposures.setdefault(record["deployment_id"], {})[
+                        record["advisory_id"]] = {
+                        "package": record["package"],
+                        "version": record["version"],
+                        "opened_day": record["opened_day"],
+                        "fix_by": record["fix_by"],
+                    }
         self.plans = {int(day): plan for day, plan in data["plans"].items()}
         self.idempotency = data["idempotency"]
         self.rebuild_indexes()
@@ -575,15 +589,31 @@ def open_exposure_rows(state: State, deployment_id=None, team_id=None):
 # Planner
 # ---------------------------------------------------------------------------
 
+_MISSING = object()
+
+
 def build_plan(state: State, day: int, slots: int) -> list[dict]:
     """Choose up to `slots` upgrades maximising closed open-exposure weight today.
 
     Obeys rules 3 and 4: only windowed deployments, only packages they run, only
     released versions newer than the running one, at most one upgrade per
     deployment and package; when no closing upgrade remains it stops.
+
+    For each (deployment, package) the best target version is found with a
+    containment sweep over the package's sorted releases instead of testing
+    every version against every advisory, and identical exposure groups are
+    evaluated once.
     """
     if slots <= 0:
         return []
+
+    # Weight factors that depend only on the advisory, not the deployment.
+    advisory_factor: dict[str, int] = {}
+    for adv_id, advisory in state.advisories.items():
+        exploited = advisory["exploited_day"] is not None and \
+            advisory["exploited_day"] <= day
+        advisory_factor[adv_id] = advisory["severity"] * (10 if exploited else 1)
+
     grouped: dict[tuple[str, str], list] = {}
     for dep_id, adv_map in state.exposures.items():
         deployment = state.deployments.get(dep_id)
@@ -593,12 +623,83 @@ def build_plan(state: State, day: int, slots: int) -> list[dict]:
             continue
         criticality = deployment["criticality"]
         for adv_id, exposure in adv_map.items():
-            advisory = state.advisories[adv_id]
-            weight = exposure_weight(
-                criticality, advisory["severity"], advisory["exploited_day"],
-                day, exposure["fix_by"])
+            weight = criticality * advisory_factor[adv_id] * (
+                5 if day > exposure["fix_by"] else 1)
             grouped.setdefault((dep_id, exposure["package"]), []).append(
-                (advisory, weight))
+                (adv_id, weight))
+
+    version_cache: dict[str, tuple[list, list]] = {}
+    span_cache: dict[str, tuple] = {}
+    group_cache: dict[tuple, object] = {}
+
+    def package_versions(package: str):
+        cached = version_cache.get(package)
+        if cached is None:
+            entries = sorted((ver(version), version)
+                             for version in state.releases.get(package, ()))
+            cached = ([item[0] for item in entries], [item[1] for item in entries])
+            version_cache[package] = cached
+        return cached
+
+    def advisory_spans(adv_id: str, version_tuples: list) -> tuple:
+        cached = span_cache.get(adv_id)
+        if cached is not None:
+            return cached
+        advisory = state.advisories[adv_id]
+        count = len(version_tuples)
+        spans = []
+        for rng in advisory["ranges"]:
+            introduced = rng["introduced"]
+            fixed = rng["fixed"]
+            lo = 0 if introduced is None else bisect_left(
+                version_tuples, ver(introduced))
+            hi = count if fixed is None else bisect_left(
+                version_tuples, ver(fixed))
+            if lo < hi:
+                spans.append((lo, hi))
+        if spans:
+            spans.sort()
+            merged = [spans[0]]
+            for lo, hi in spans[1:]:
+                last_lo, last_hi = merged[-1]
+                if lo <= last_hi:
+                    if hi > last_hi:
+                        merged[-1] = (last_lo, hi)
+                else:
+                    merged.append((lo, hi))
+            result = tuple(merged)
+        else:
+            result = ()
+        span_cache[adv_id] = result
+        return result
+
+    def evaluate_group(package: str, running_tuple: tuple,
+                       exposures: tuple):
+        version_tuples, version_strings = package_versions(package)
+        start = bisect_right(version_tuples, running_tuple)
+        count = len(version_tuples)
+        if start >= count:
+            return None
+        diff = [0] * (count + 1)
+        total = 0
+        for adv_id, weight in exposures:
+            total += weight
+            for lo, hi in advisory_spans(adv_id, version_tuples):
+                diff[lo] += weight
+                diff[hi] -= weight
+        covered = sum(diff[:start]) if start else 0
+        best_closed = 0
+        best_idx = -1
+        for index in range(start, count):
+            covered += diff[index]
+            closed = total - covered
+            # Later (newer) versions win ties, matching the previous scan.
+            if closed > 0 and closed >= best_closed:
+                best_closed = closed
+                best_idx = index
+        if best_idx < 0:
+            return None
+        return best_closed, version_strings[best_idx]
 
     candidates = []
     for (dep_id, package), exposures in grouped.items():
@@ -607,24 +708,14 @@ def build_plan(state: State, day: int, slots: int) -> list[dict]:
         if running is None:
             continue
         running_tuple = ver(running)
-        best_weight = 0
-        best_version = None
-        best_tuple = None
-        for version in state.releases.get(package, ()):
-            target = ver(version)
-            if target <= running_tuple:
-                continue
-            closed = 0
-            for advisory, weight in exposures:
-                if not in_ranges(version, advisory["ranges"]):
-                    closed += weight
-            if closed > best_weight or (
-                    closed == best_weight and closed > 0
-                    and (best_tuple is None or target > best_tuple)):
-                best_weight = closed
-                best_version = version
-                best_tuple = target
-        if best_weight > 0:
+        signature = tuple(sorted(exposures))
+        cache_key = (package, running_tuple, signature)
+        result = group_cache.get(cache_key, _MISSING)
+        if result is _MISSING:
+            result = evaluate_group(package, running_tuple, signature)
+            group_cache[cache_key] = result
+        if result is not None:
+            best_weight, best_version = result
             candidates.append((best_weight, dep_id, package, best_version))
     candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
     upgrades = []
@@ -643,11 +734,29 @@ def build_plan(state: State, day: int, slots: int) -> list[dict]:
 
 STORE: Store  # initialized in main()
 
-EXPORT_FORMAT = "exposure-stage1-export-v1"
+
+class RawResponse:
+    """A pre-serialized JSON response body."""
+
+    __slots__ = ("body",)
+
+    def __init__(self, body: bytes) -> None:
+        self.body = body
 
 
-def import_checksum(payload: dict) -> str:
-    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
+EXPORT_FORMAT = "exposure-stage1-export-v2"
+
+
+def _payload_bytes(payload) -> bytes:
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def build_export_response(state: State) -> RawResponse:
+    payload_bytes = _payload_bytes(state.to_dict())
+    checksum = hashlib.sha256(payload_bytes).hexdigest()
+    prefix = ('{"format":' + json.dumps(EXPORT_FORMAT) + ',"payload":').encode("utf-8")
+    suffix = (',"checksum":' + json.dumps(checksum) + "}").encode("utf-8")
+    return RawResponse(prefix + payload_bytes + suffix)
 
 
 def state_from_reset(body: dict) -> dict:
@@ -728,7 +837,7 @@ def validate_import_payload(payload) -> dict:
     required = {
         "accepted_day", "caller_tokens", "tokens_history", "teams",
         "deployments", "releases", "releases_all", "advisories",
-        "scans_log", "changes_log", "tokens_log", "exposures",
+        "scans_log", "changes_log", "tokens_log",
         "exposure_log", "plans", "idempotency",
     }
     if set(payload.keys()) != required:
@@ -736,7 +845,7 @@ def validate_import_payload(payload) -> dict:
     if not is_int(payload["accepted_day"]) or payload["accepted_day"] < 0:
         fail_validation("invalid import document")
     dict_fields = ("caller_tokens", "deployments", "releases", "advisories",
-                   "exposures", "plans", "idempotency")
+                   "plans", "idempotency")
     list_fields = ("tokens_history", "teams", "releases_all", "scans_log",
                    "changes_log", "tokens_log", "exposure_log")
     for name in dict_fields:
@@ -766,15 +875,13 @@ def validate_import_payload(payload) -> dict:
             int(day_key)
             if not isinstance(plan, dict) or not isinstance(plan.get("upgrades"), list):
                 fail_validation("invalid import document")
-        for dep_id, adv_map in payload["exposures"].items():
-            if not isinstance(adv_map, dict):
+        for record in payload["exposure_log"]:
+            if not isinstance(record, dict):
                 fail_validation("invalid import document")
-            for adv_id, exposure in adv_map.items():
-                if not isinstance(exposure, dict):
+            for key in ("deployment_id", "advisory_id", "package", "version",
+                        "opened_day", "fix_by", "closed_day"):
+                if key not in record:
                     fail_validation("invalid import document")
-                for key in ("package", "version", "opened_day", "fix_by"):
-                    if key not in exposure:
-                        fail_validation("invalid import document")
         for caller, key_map in payload["idempotency"].items():
             if not isinstance(key_map, dict):
                 fail_validation("invalid import document")
@@ -800,12 +907,17 @@ class Handler(BaseHTTPRequestHandler):
     # -- low-level response -------------------------------------------------
 
     def _send(self, status: int, payload) -> None:
-        if payload is None:
+        if isinstance(payload, RawResponse):
+            body = payload.body
+            has_body = True
+        elif payload is None:
             body = b""
+            has_body = False
         else:
             body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            has_body = True
         self.send_response(status)
-        if payload is not None:
+        if has_body:
             self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -953,12 +1065,7 @@ class Handler(BaseHTTPRequestHandler):
             STORE.commit({"type": "replace", "state": new_state}, checkpoint=True)
             return 204, None
         if method == "GET" and parts == ["_test", "export"]:
-            payload = state.to_dict()
-            return 200, {
-                "format": EXPORT_FORMAT,
-                "payload": payload,
-                "checksum": import_checksum(payload),
-            }
+            return 200, build_export_response(state)
         if method == "POST" and parts == ["_test", "import"]:
             document = self._read_json()
             if set(document.keys()) != {"format", "payload", "checksum"}:
@@ -966,8 +1073,9 @@ class Handler(BaseHTTPRequestHandler):
             if document["format"] != EXPORT_FORMAT:
                 fail_validation("invalid import document")
             payload = validate_import_payload(document["payload"])
+            checksum = hashlib.sha256(_payload_bytes(payload)).hexdigest()
             if not isinstance(document["checksum"], str) or \
-                    document["checksum"] != import_checksum(payload):
+                    document["checksum"] != checksum:
                 fail_validation("invalid import document")
             STORE.commit({"type": "replace", "state": payload}, checkpoint=True)
             return 204, None
