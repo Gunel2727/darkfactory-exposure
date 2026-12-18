@@ -204,6 +204,12 @@ def check_criticality(value) -> int:
     return value
 
 
+def check_version(value, ecosystem: str = "plain") -> str:
+    if not isinstance(value, str) or not is_version(value, ecosystem):
+        fail_validation("invalid version")
+    return value
+
+
 def ecosystem_of(data: dict) -> str:
     if "ecosystem" not in data:
         return "plain"

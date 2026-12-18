@@ -1248,9 +1248,10 @@ class Handler(BaseHTTPRequestHandler):
     def _post_release(self, caller: str, path: str) -> tuple[int, object]:
         state = STORE.state
         body = self._read_json()
-        check_keys(body, ("package", "version", "day"))
+        check_keys(body, ("package", "version", "day"), ("ecosystem",))
         package = check_package(body["package"])
-        version = check_version(body["version"])
+        ecosystem = ecosystem_of(body)
+        version = check_version(body["version"], ecosystem)
         day = check_day(body["day"])
         key = self._idempotency_key()
         outcome, info = self._lookup_idem(caller, key, path, body)
