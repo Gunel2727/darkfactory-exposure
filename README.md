@@ -4,6 +4,10 @@ A multi-agent build of the **Exposure** service for the Dark Factory Hackathon (
 
 Process, roles and mistakes are documented in [FACTORY.md](FACTORY.md) and [mandates/](mandates/). The full agent conversation is in [room.json](room.json).
 
+## Demo Video
+
+[Watch the demo video](https://drive.google.com/file/d/1wfz--R72yyoQNLDI8A1MurtkOos32t4I/view?usp=drivesdk)
+
 ## What it is
 
 A standard-library Python HTTP service that tracks which deployments are exposed to security advisories. Each stage extends the previous one and lives in its own folder with its own `Dockerfile` and `RUN.md`:
