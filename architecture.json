@@ -1,0 +1,25 @@
+{
+  "kind": "layered",
+  "title": "Exposure Service Bug Fixes",
+  "layers": [
+    {
+      "id": "api",
+      "title": "API Handlers",
+      "items": [
+        { "id": "stage2_advisories", "label": "Stage 2 Advisories" },
+        { "id": "stage3_requirements", "label": "Stage 3 Requirements" },
+        { "id": "stage4_advisories", "label": "Stage 4 Advisories" }
+      ]
+    },
+    {
+      "id": "core",
+      "title": "Core Logic",
+      "items": [
+        { "id": "version_matching", "label": "Version Matching & Ecosystems" }
+      ]
+    }
+  ],
+  "flows": [
+    { "from": "api", "to": "core", "label": "validation & processing" }
+  ]
+}
