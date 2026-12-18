@@ -731,7 +731,7 @@ def build_plan(state: State, day: int, slots: int) -> list[dict]:
     def package_versions(package: str):
         cached = version_cache.get(package)
         if cached is None:
-            entries = sorted((ver(version), version)
+            entries = sorted((version_key("plain", version), version)
                              for version in state.releases.get(package, ()))
             cached = ([item[0] for item in entries], [item[1] for item in entries])
             version_cache[package] = cached
@@ -748,9 +748,9 @@ def build_plan(state: State, day: int, slots: int) -> list[dict]:
             introduced = rng["introduced"]
             fixed = rng["fixed"]
             lo = 0 if introduced is None else bisect_left(
-                version_tuples, ver(introduced))
+                version_tuples, version_key("plain", introduced))
             hi = count if fixed is None else bisect_left(
-                version_tuples, ver(fixed))
+                version_tuples, version_key("plain", fixed))
             if lo < hi:
                 spans.append((lo, hi))
         if spans:
@@ -803,7 +803,7 @@ def build_plan(state: State, day: int, slots: int) -> list[dict]:
         running = deployment["packages"].get(package)
         if running is None:
             continue
-        running_tuple = ver(running)
+        running_tuple = version_key("plain", running)
         signature = tuple(sorted(exposures))
         cache_key = (package, running_tuple, signature)
         result = group_cache.get(cache_key, _MISSING)
@@ -1420,7 +1420,7 @@ class Handler(BaseHTTPRequestHandler):
         for package, version in packages_after.items():
             for advisory_id in state.advisory_by_package.get(package, ()):
                 advisory = state.advisories[advisory_id]
-                if in_ranges(version, advisory["ranges"]):
+                if in_ranges(advisory.get("ecosystem", "plain"), version, advisory["ranges"]):
                     holding[advisory_id] = (package, version, advisory)
         exposures_after = {}
         for advisory_id, (package, version, advisory) in holding.items():
