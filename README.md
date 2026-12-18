@@ -6,7 +6,7 @@ Process, roles and mistakes are documented in [FACTORY.md](FACTORY.md) and [mand
 
 ## Demo Video
 
-[Watch the demo video](https://drive.google.com/file/d/1wfz--R72yyoQNLDI8A1MurtkOos32t4I/view?usp=drivesdk)
+[Watch the demo video](https://youtu.be/Ofoh8mbtSGI)
 
 ## What it is
 
