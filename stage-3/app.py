@@ -1431,9 +1431,10 @@ class Handler(BaseHTTPRequestHandler):
         state = STORE.state
         body = self._read_json()
         check_keys(body, ("advisory_id", "package", "ranges", "severity",
-                          "likelihood", "day"))
+                          "likelihood", "day"), ("ecosystem",))
         advisory_id = check_id(body["advisory_id"])
         package = check_package(body["package"])
+        ecosystem = ecosystem_of(body)
         ranges_in = body["ranges"]
         if not isinstance(ranges_in, list) or not (1 <= len(ranges_in) <= 10):
             fail_validation("ranges must hold 1 to 10 ranges")
@@ -1443,10 +1444,10 @@ class Handler(BaseHTTPRequestHandler):
             check_keys(rng, ("introduced", "fixed"))
             introduced = rng["introduced"]
             fixed = rng["fixed"]
-            eco = "plain" # check against package ecosystem if available
+            eco = ecosystem
             rel_list = state.releases.get(package, [])
-            if rel_list:
-                eco = rel_list[0].get("ecosystem", "plain")
+            if rel_list and "ecosystem" in rel_list[0]:
+                eco = rel_list[0]["ecosystem"]
             if introduced is not None:
                 introduced = check_version(introduced, eco)
             if fixed is not None:

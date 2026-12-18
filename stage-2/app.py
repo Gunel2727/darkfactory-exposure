@@ -1281,9 +1281,10 @@ class Handler(BaseHTTPRequestHandler):
         state = STORE.state
         body = self._read_json()
         check_keys(body, ("advisory_id", "package", "ranges", "severity",
-                          "likelihood", "day"))
+                          "likelihood", "day"), ("ecosystem",))
         advisory_id = check_id(body["advisory_id"])
         package = check_package(body["package"])
+        ecosystem = ecosystem_of(body)
         ranges_in = body["ranges"]
         if not isinstance(ranges_in, list) or not (1 <= len(ranges_in) <= 10):
             fail_validation("ranges must hold 1 to 10 ranges")
@@ -1294,10 +1295,10 @@ class Handler(BaseHTTPRequestHandler):
             introduced = rng["introduced"]
             fixed = rng["fixed"]
             if introduced is not None:
-                introduced = check_version(introduced)
+                introduced = check_version(introduced, ecosystem)
             if fixed is not None:
-                fixed = check_version(fixed)
-            if introduced is not None and fixed is not None and ver(introduced) >= ver(fixed):
+                fixed = check_version(fixed, ecosystem)
+            if introduced is not None and fixed is not None and version_key(ecosystem, introduced) >= version_key(ecosystem, fixed):
                 fail_validation("introduced must be older than fixed")
             ranges.append({"introduced": introduced, "fixed": fixed})
         severity = body["severity"]
@@ -1322,6 +1323,7 @@ class Handler(BaseHTTPRequestHandler):
                                       "already_exists", "advisory already exists")
         advisory = {
             "advisory_id": advisory_id,
+            "ecosystem": ecosystem,
             "package": package,
             "ranges": ranges,
             "severity": severity,
@@ -1333,7 +1335,7 @@ class Handler(BaseHTTPRequestHandler):
         due = fix_by_for(day, severity)
         for dep_id, deployment in state.deployments.items():
             running = deployment["packages"].get(package)
-            if running is not None and in_ranges(running, ranges):
+            if running is not None and in_ranges(ecosystem, running, ranges):
                 opens[dep_id] = {
                     "package": package,
                     "version": running,

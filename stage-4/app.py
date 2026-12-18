@@ -1281,9 +1281,10 @@ class Handler(BaseHTTPRequestHandler):
     def _post_advisory(self, caller: str, path: str) -> tuple[int, object]:
         state = STORE.state
         body = self._read_json()
-        check_keys(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+        check_keys(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"), ("ecosystem",))
         advisory_id = check_id(body["advisory_id"])
         package = check_package(body["package"])
+        ecosystem = ecosystem_of(body)
         ranges = body["ranges"]
         severity = body["severity"]
         likelihood = body["likelihood"]
@@ -1301,6 +1302,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._idem_refusal(caller, key, path, canonical, 409, "already_exists", "exists")
         advisory = {
             "advisory_id": advisory_id,
+            "ecosystem": ecosystem,
             "package": package,
             "ranges": ranges,
             "severity": severity,
